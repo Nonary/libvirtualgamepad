@@ -85,6 +85,7 @@ inline void fill_pairing(std::uint8_t *buffer, const std::array<std::uint8_t, 6>
   buffer[7] = 0x08;
   buffer[8] = 0x25;
   buffer[9] = 0x00;
+  std::memset(buffer + 10, 0, 10);
 }
 inline std::size_t get_feature(std::uint8_t id, std::uint8_t *buffer,
                                std::size_t capacity, const feature_state &state) noexcept {
@@ -95,8 +96,8 @@ inline std::size_t get_feature(std::uint8_t id, std::uint8_t *buffer,
     case firmware_id: length = firmware.size(); break;
     default: return 0;
   }
-  if (buffer == nullptr || capacity < length) return 0;
-  std::memset(buffer, 0, capacity);
+  if (buffer == nullptr || length == 0 || capacity < length) return 0;
+  std::memset(buffer, 0, length);
   switch (id) {
     case calibration_id: std::memcpy(buffer, calibration.data(), length); break;
     case firmware_id: std::memcpy(buffer, firmware.data(), length); break;
