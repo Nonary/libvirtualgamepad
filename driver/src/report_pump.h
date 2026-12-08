@@ -34,6 +34,7 @@ inline constexpr std::size_t k_max_report_bytes = 64;
 // than this would trade memory for transitions nobody will see in time.
 inline constexpr std::uint8_t k_transition_capacity = 16;
 inline constexpr std::uint8_t k_priority_capacity = 4;
+inline constexpr std::size_t k_in_flight_capacity = 8;
 
 struct report_buffer {
   std::uint8_t data[k_max_report_bytes];
@@ -62,6 +63,17 @@ class report_pump {
 
   // Marks VHF able to accept another report.
   void set_ready() noexcept;
+
+  // Reserves a dedicated in-flight buffer for the next report so concurrent or
+  // sequential submissions never overwrite a buffer still owned by VHF.
+  [[nodiscard]] const report_buffer *acquire_in_flight() noexcept;
+
+  // Releases a buffer previously returned by acquire_in_flight() once the
+  // submit call finishes and VHF no longer reads it.
+  void release_in_flight(const report_buffer *buffer) noexcept;
+
+  // Marks all in-flight buffers free (use on full device/slot reset).
+  void reset_in_flight() noexcept;
 
   // Takes the next report into storage owned by the pump. VHF retains this
   // buffer until its next readiness callback; enqueue must not overwrite it.
@@ -96,10 +108,17 @@ class report_pump {
   }
 
  private:
+  struct in_flight_entry {
+    report_buffer buffer{};
+    bool occupied{};
+  };
+
   static void store(report_buffer *slot, const void *data, std::uint32_t length, std::uint8_t report_id) noexcept;
+  [[nodiscard]] bool pop_next_locked(report_buffer *out) noexcept;
 
   bool ready_ {};
   report_buffer in_flight_ {};
+  in_flight_entry in_flight_slots_[k_in_flight_capacity] {};
   report_buffer priority_[k_priority_capacity] {};
   std::uint8_t priority_count_ {};
   report_buffer transitions_[k_transition_capacity] {};

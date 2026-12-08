@@ -20,10 +20,19 @@ void report_pump::store(
   slot->report_id = report_id;
 }
 
+void report_pump::reset_in_flight() noexcept {
+  for (in_flight_entry &entry : in_flight_slots_) {
+    entry.buffer = {};
+    entry.occupied = false;
+  }
+}
+
 void report_pump::reset() noexcept {
   // Custom buffering requires a VHF readiness callback even for the first
   // submission. Reset is only called before creation or after VhfDelete.
   ready_ = false;
+  in_flight_ = {};
+  reset_in_flight();
   priority_count_ = 0;
   transition_head_ = 0;
   transition_count_ = 0;
@@ -129,37 +138,83 @@ void report_pump::set_ready() noexcept {
   ready_ = true;
 }
 
-report_buffer *report_pump::take() noexcept {
-  if (!ready_) {
-    return nullptr;
+bool report_pump::pop_next_locked(report_buffer *const out) noexcept {
+  if (!ready_ || out == nullptr) {
+    return false;
   }
 
   if (priority_count_ > 0) {
-    in_flight_ = priority_[0];
+    *out = priority_[0];
     for (std::uint8_t i = 1; i < priority_count_; ++i) {
       priority_[i - 1] = priority_[i];
     }
     --priority_count_;
     ready_ = false;
-    return &in_flight_;
+    return true;
   }
 
   if (transition_count_ > 0) {
-    in_flight_ = transitions_[transition_head_];
+    *out = transitions_[transition_head_];
     transition_head_ = static_cast<std::uint8_t>((transition_head_ + 1) % k_transition_capacity);
     --transition_count_;
     ready_ = false;
-    return &in_flight_;
+    return true;
   }
 
   if (have_latest_) {
-    in_flight_ = latest_;
+    *out = latest_;
     have_latest_ = false;
     ready_ = false;
-    return &in_flight_;
+    return true;
   }
 
-  return nullptr;
+  return false;
+}
+
+const report_buffer *report_pump::acquire_in_flight() noexcept {
+  if (!ready_) {
+    return nullptr;
+  }
+
+  in_flight_entry *free_slot = nullptr;
+  for (in_flight_entry &entry : in_flight_slots_) {
+    if (!entry.occupied) {
+      free_slot = &entry;
+      break;
+    }
+  }
+  if (free_slot == nullptr) {
+    return nullptr;
+  }
+
+  report_buffer candidate{};
+  if (!pop_next_locked(&candidate)) {
+    return nullptr;
+  }
+
+  free_slot->buffer = candidate;
+  free_slot->occupied = true;
+  return &free_slot->buffer;
+}
+
+void report_pump::release_in_flight(const report_buffer *const buffer) noexcept {
+  if (buffer == nullptr) {
+    return;
+  }
+  for (in_flight_entry &entry : in_flight_slots_) {
+    if (entry.occupied && &entry.buffer == buffer) {
+      entry.buffer = {};
+      entry.occupied = false;
+      return;
+    }
+  }
+}
+
+report_buffer *report_pump::take() noexcept {
+  if (!pop_next_locked(&in_flight_)) {
+    return nullptr;
+  }
+  return &in_flight_;
 }
 
 }  // namespace lvg::driver
