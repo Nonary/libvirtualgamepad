@@ -3,7 +3,7 @@
 
 Tests scheduling/lifetime logic, not WDK compatibility or real timer precision:
 the tick, arming, the take-time clock stamp (mark_sc26_report_taken), the
-sequence numbering, pump_report_locked and submit_taken run as written in
+sequence numbering, and the report pump helpers run as written in
 driver.cpp against a pump fake with the production take order.
 Pass --baseline to compare against the checked-out commit before local edits.
 """
@@ -161,33 +161,33 @@ int main(){int failures=0;
  // Input path: a snapshot queued while VHF has no read pending is not stamped;
  // the stamp lands when the readiness callback takes it.
  {auto& s=c.controllers[0];s.pump.ready_=false;s.sc26.last_report_us=1;s.sc26_wire_sequence=9;int report=42;
-  lvg::driver::report_buffer next{};bool have=false;VHFHANDLE vhf=nullptr;clock_us=50000;arms=0;
-  lock_context(&c);auto st=pump_report_locked(&c,s,&report,sizeof(report),lvg::driver::k_sc26_input_report_id,lvg::driver::report_kind::continuous,&next,&have,&vhf);unlock_context(&c);
-  check(NT_SUCCESS(st) && !have && s.sc26.last_report_us==1 && arms==0 && s.submits_in_flight==0,
+  VHFHANDLE vhf=nullptr;clock_us=50000;arms=0;
+  lock_context(&c);auto st=pump_report_locked(&c,s,&report,sizeof(report),lvg::driver::k_sc26_input_report_id,lvg::driver::report_kind::continuous,&vhf);unlock_context(&c);
+  check(NT_SUCCESS(st) && vhf==nullptr && s.sc26.last_report_us==1 && arms==0 && s.submits_in_flight==0,
         "a state report queued without a pending read is neither stamped nor armed");
   clock_us=52000;s.pump.set_ready();
-  lock_context(&c);st=pump_report_locked(&c,s,nullptr,0,lvg::driver::k_sc26_input_report_id,lvg::driver::report_kind::continuous,&next,&have,&vhf);unlock_context(&c);
-  check(NT_SUCCESS(st) && have && vhf==s.vhf && s.submits_in_flight==1 && next.data[1]==9 && s.sc26_wire_sequence==10,
-        "the readiness callback takes the waiting snapshot with the handle, the in-flight count and the sequence");
-  check(s.pump.in_flight_.data[1]==9,"the sequence is stamped on the pump-owned buffer VHF reads, not only the bookkeeping copy");
+  lock_context(&c);st=pump_report_locked(&c,s,nullptr,0,lvg::driver::k_sc26_input_report_id,lvg::driver::report_kind::continuous,&vhf);unlock_context(&c);
+  check(NT_SUCCESS(st) && vhf==s.vhf && s.submits_in_flight==1 && s.sc26_wire_sequence==10,
+        "readiness lets the pump take the waiting snapshot and reserve the handle");
+  check(s.pump.in_flight_.data[1]==9,"the sequence is stamped on the pump-owned buffer VHF reads");
   check(s.sc26.last_report_us==52000 && arms==1,"the keep-alive clock is stamped at take time and the timer re-armed");
-  submitted=0;check(NT_SUCCESS(submit_taken(&c,s,next,vhf)) && submitted==1 && last_submitted_id==lvg::driver::k_sc26_input_report_id && s.submits_in_flight==0
+  submitted=0;check(NT_SUCCESS(submit_taken(&c,s,vhf)) && submitted==1 && last_submitted_id==lvg::driver::k_sc26_input_report_id && s.submits_in_flight==0
         && last_packet==&s.read_transfer && last_buffer==s.pump.in_flight_.data && last_packet->reportBufferLen==s.pump.in_flight_.length,
         "submit_taken hands the taken report to VHF and releases the in-flight count");
   // The tick's rearm=false path leaves arming to the tick itself.
   s.pump.set_ready();arms=0;clock_us=60000;
-  lock_context(&c);st=pump_report_locked(&c,s,&report,sizeof(report),lvg::driver::k_sc26_input_report_id,lvg::driver::report_kind::continuous,&next,&have,&vhf,false);unlock_context(&c);
-  check(have && s.sc26.last_report_us==60000 && arms==0,"rearm=false stamps the clock but leaves the timer to the caller");
-  std::ignore=submit_taken(&c,s,next,vhf);
-  // A failed submit while the worker is parked is the only chance to arm again.
+  lock_context(&c);st=pump_report_locked(&c,s,&report,sizeof(report),lvg::driver::k_sc26_input_report_id,lvg::driver::report_kind::continuous,&vhf,false);unlock_context(&c);
+  check(vhf==s.vhf && s.sc26.last_report_us==60000 && arms==0,"rearm=false stamps the clock but leaves the timer to the caller");
+  std::ignore=submit_taken(&c,s,vhf);
+  // A failed submit leaves the parked worker waiting for readiness.
   s.pump.set_ready();
-  lock_context(&c);std::ignore=pump_report_locked(&c,s,&report,sizeof(report),lvg::driver::k_sc26_input_report_id,lvg::driver::report_kind::continuous,&next,&have,&vhf,false);unlock_context(&c);
+  lock_context(&c);std::ignore=pump_report_locked(&c,s,&report,sizeof(report),lvg::driver::k_sc26_input_report_id,lvg::driver::report_kind::continuous,&vhf,false);unlock_context(&c);
   c.sc26_timer_parked=true;vhf_submit_status=-5;arms=0;
-  check(!NT_SUCCESS(submit_taken(&c,s,next,vhf)) && !s.pump.ready() && s.submits_in_flight==0 && arms==0,
+  check(!NT_SUCCESS(submit_taken(&c,s,vhf)) && !s.pump.ready() && s.submits_in_flight==0 && arms==0,
         "a failed submit leaves readiness and the parked keep-alive to VHF's callback");
   vhf_submit_status=0;c.sc26_timer_parked=false;}
- {// D22-02: the readiness callback is the second take site. It grants readiness, takes into
-  // pump-owned storage, submits the slot-owned packet and resumes a parked keep-alive timer.
+ {// D22-02: the callback grants readiness, takes into pump-owned storage,
+  // submits the slot-owned packet and resumes a parked keep-alive timer.
   auto& s=c.controllers[0];s.parent=&c;s.pump.ready_=false;s.submits_in_flight=0;s.sc26_wire_sequence=20;int report=43;
   check(s.pump.enqueue(&report,sizeof(report),lvg::driver::k_sc26_input_report_id,lvg::driver::report_kind::continuous),"a state queued while VHF holds no read");
   c.sc26_timer_parked=true;arms=0;submitted=0;clock_us=70000;last_packet=nullptr;last_buffer=nullptr;
@@ -203,12 +203,12 @@ int main(){int failures=0;
   check(submitted==0,"a null client context or an orphaned slot is ignored");s.parent=&c;s.pump.ready_=true;
   // Admission is the production gate: a Starting slot with a published handle is served
   // (VHF asks for reports from inside VhfStart), a draining or detached one is not.
-  int report2=44;lvg::driver::report_buffer next{};bool have=false;VHFHANDLE vhf=nullptr;
-  s.state=slot_state::starting;lock_context(&c);auto st=pump_report_locked(&c,s,&report2,sizeof(report2),lvg::driver::k_sc26_input_report_id,lvg::driver::report_kind::continuous,&next,&have,&vhf);unlock_context(&c);
-  check(NT_SUCCESS(st) && have && s.submits_in_flight==1,"a starting slot with a published handle already serves the pump");
-  std::ignore=submit_taken(&c,s,next,vhf);s.pump.set_ready();
-  s.state=slot_state::stopping;lock_context(&c);st=pump_report_locked(&c,s,&report2,sizeof(report2),lvg::driver::k_sc26_input_report_id,lvg::driver::report_kind::continuous,&next,&have,&vhf);unlock_context(&c);
-  check(st==STATUS_DEVICE_NOT_READY && !have && s.submits_in_flight==0,"a draining slot refuses the pump");
+  int report2=44;VHFHANDLE vhf=nullptr;
+  s.state=slot_state::starting;lock_context(&c);auto st=pump_report_locked(&c,s,&report2,sizeof(report2),lvg::driver::k_sc26_input_report_id,lvg::driver::report_kind::continuous,&vhf);unlock_context(&c);
+  check(NT_SUCCESS(st) && vhf==s.vhf && s.submits_in_flight==1,"a starting slot with a published handle already serves the pump");
+  std::ignore=submit_taken(&c,s,vhf);s.pump.set_ready();
+  s.state=slot_state::stopping;lock_context(&c);st=pump_report_locked(&c,s,&report2,sizeof(report2),lvg::driver::k_sc26_input_report_id,lvg::driver::report_kind::continuous,&vhf);unlock_context(&c);
+  check(st==STATUS_DEVICE_NOT_READY && vhf==nullptr && s.submits_in_flight==0,"a draining slot refuses the pump");
   s.state=slot_state::active;auto handle=s.vhf;s.vhf=nullptr;submitted=0;evt_vhf_ready_for_next_report(&s);
   check(submitted==0 && s.pump.ready(),"readiness on a detached slot neither takes nor touches readiness");
   s.vhf=handle;s.pump.ready_=true;}
@@ -250,12 +250,14 @@ signatures = [
  'void stamp_sc26_sequence(controller_slot &slot, lvg::driver::report_buffer &report) noexcept',
  'void mark_sc26_report_taken(\n  device_context *const context,\n  controller_slot &slot,\n'
  '  lvg::driver::report_buffer &report,\n  const bool rearm_keepalive) noexcept',
+ '[[nodiscard]] VHFHANDLE take_report_locked(\n  device_context *const context,\n  controller_slot &slot,\n'
+ '  const bool rearm_keepalive) noexcept',
  '[[nodiscard]] NTSTATUS pump_report_locked(\n  device_context *const context,\n  controller_slot &slot,\n'
  '  const void *const data,\n  const ULONG length,\n  const UCHAR report_id,\n  const lvg::driver::report_kind kind,\n'
- '  lvg::driver::report_buffer *const next,\n  bool *const have_next,\n  VHFHANDLE *const vhf,\n'
+ '  VHFHANDLE *const out_vhf,\n'
  '  const bool rearm_keepalive = true) noexcept',
  'NTSTATUS submit_taken(\n  device_context *const context,\n  controller_slot &slot,\n'
- '  const lvg::driver::report_buffer &next,\n  const VHFHANDLE vhf) noexcept',
+ '  VHFHANDLE vhf) noexcept',
  'bool sc26_keepalive_tick(device_context *const context) noexcept',
  'void evt_vhf_ready_for_next_report(PVOID vhf_client_context)',
  'void arm_sc26_keepalive(device_context *const context) noexcept',

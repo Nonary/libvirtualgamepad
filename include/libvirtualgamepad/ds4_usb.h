@@ -104,7 +104,7 @@ inline std::size_t get_feature(std::uint8_t id, std::uint8_t *buffer,
     default: return 0;
   }
   if (buffer == nullptr || length == 0 || capacity < length) return 0;
-  std::memset(buffer, 0, length);
+  std::memset(buffer, 0, capacity);
   buffer[0] = id;
   switch (id) {
     case calibration_id: std::memcpy(buffer, calibration.data(), length); break;

@@ -183,8 +183,8 @@ struct controller_slot {
   // the feature channel's unknown commands.
   std::uint32_t haptic_evicted;
   std::uint32_t settings_evicted;
-  // Submissions that copied `vhf` under state_lock and are still inside
-  // VhfReadReportSubmit. Teardown nulls `vhf`, waits for zero, then deletes:
+  // A report reserved under state_lock until VhfReadReportSubmit returns.
+  // Teardown nulls `vhf`, waits for zero, then deletes:
   // VhfDelete only waits for VHF's own callbacks, not for the keep-alive
   // worker or an IOCTL that already holds the handle.
   std::uint32_t submits_in_flight;
@@ -215,7 +215,8 @@ struct controller_slot {
   // leave a polling application spinning.
   lvg::driver::report_pump pump;
   // Both the packet and its pump-owned payload survive submission until VHF
-  // grants the next read. They must also survive until VhfDelete completes.
+  // grants the next read and VhfReadReportSubmit has returned. Teardown keeps
+  // them valid through VhfDelete.
   HID_XFER_PACKET read_transfer;
   // VHF does not copy these, so they live for as long as the child does.
   GUID container_id;
@@ -402,7 +403,6 @@ void reset_slot(controller_slot *slot) noexcept {
   auto *const parent = slot->parent;
   const auto controller_id = slot->controller_id;
   const auto generation = slot->generation;
-  slot->pump.reset_in_flight();
   std::memset(slot, 0, sizeof(*slot));
   slot->parent = parent;
   slot->controller_id = controller_id;
@@ -802,16 +802,30 @@ void wait_for_submits(device_context *const context, controller_slot &slot) noex
   }
 }
 
-struct submitted_report {
-  const lvg::driver::report_buffer *owned {};
-  lvg::driver::report_buffer snapshot {};
-  HID_XFER_PACKET transfer {};
-  VHFHANDLE vhf {};
-};
+// Caller holds state_lock and has checked accepts_vhf_callbacks. A readiness
+// callback during a submit grants credit but leaves the packet untouched.
+[[nodiscard]] VHFHANDLE take_report_locked(
+  device_context *const context,
+  controller_slot &slot,
+  const bool rearm_keepalive) noexcept {
+  if (slot.submits_in_flight != 0) {
+    return nullptr;
+  }
+
+  auto *const taken = slot.pump.take();
+  if (taken == nullptr) {
+    return nullptr;
+  }
+
+  mark_sc26_report_taken(context, slot, *taken, rearm_keepalive);
+  slot.read_transfer = {taken->data, taken->length, taken->report_id};
+  ++slot.submits_in_flight;
+  return slot.vhf;
+}
 
 // The queueing half of pump_report, for a caller that already holds
-// state_lock: queues `data` (if any) and takes the next report VHF can accept
-// into `next`, capturing the handle and counting the submission in flight. The
+// state_lock: queues `data` (if any) and takes the next report VHF can accept,
+// capturing the handle and counting the submission in flight. The
 // caller releases the lock and finishes with submit_taken(). Encoding and
 // queueing under one lock hold keeps a resend of older state from landing
 // behind a newer input that was encoded in between. A Steam Controller state
@@ -827,41 +841,16 @@ struct submitted_report {
   const ULONG length,
   const UCHAR report_id,
   const lvg::driver::report_kind kind,
-  submitted_report *const out_submit,
+  VHFHANDLE *const out_vhf,
   const bool rearm_keepalive = true) noexcept {
-  if (out_submit != nullptr) {
-    *out_submit = {};
-  }
+  *out_vhf = nullptr;
   if (!accepts_vhf_callbacks(slot)) {
     return STATUS_DEVICE_NOT_READY;
   }
   if (data != nullptr) {
     std::ignore = slot.pump.enqueue(data, length, report_id, kind);
   }
-  // The pump keeps the taken report in storage VHF may still read from after
-  // VhfReadReportSubmit returns (deferred reads); the slot's packet points at
-  // that storage, never at a copy on a caller's stack. `*next` is a copy for
-  // the caller's bookkeeping only.
-  const lvg::driver::report_buffer *const taken = slot.pump.acquire_in_flight();
-  if (taken == nullptr) {
-    return STATUS_SUCCESS;
-  }
-
-  lvg::driver::report_buffer mutable_copy = *taken;
-  mark_sc26_report_taken(context, slot, mutable_copy, rearm_keepalive);
-
-  if (out_submit != nullptr) {
-    out_submit->owned = taken;
-    out_submit->snapshot = mutable_copy;
-    out_submit->transfer = HID_XFER_PACKET{
-      out_submit->snapshot.data,
-      out_submit->snapshot.length,
-      out_submit->snapshot.report_id
-    };
-    out_submit->vhf = slot.vhf;
-    slot.read_transfer = out_submit->transfer;
-    ++slot.submits_in_flight;
-  }
+  *out_vhf = take_report_locked(context, slot, rearm_keepalive);
   return STATUS_SUCCESS;
 }
 
@@ -869,20 +858,21 @@ struct submitted_report {
 NTSTATUS submit_taken(
   device_context *const context,
   controller_slot &slot,
-  submitted_report &submitted) noexcept {
-  if (submitted.owned == nullptr || submitted.vhf == nullptr) {
-    return STATUS_SUCCESS;
-  }
-  const NTSTATUS status = VhfReadReportSubmit(submitted.vhf, &submitted.transfer);
-  lock_context(context);
-  slot.pump.release_in_flight(submitted.owned);
-  if (slot.submits_in_flight > 0) {
+  VHFHANDLE vhf) noexcept {
+  const NTSTATUS status = VhfReadReportSubmit(vhf, &slot.read_transfer);
+  for (;;) {
+    lock_context(context);
     --slot.submits_in_flight;
+    // Consume any credit granted during the call before dropping the lock.
+    // With no credit, the pump retains the packet payload for deferred reads.
+    vhf = accepts_vhf_callbacks(slot) ? take_report_locked(context, slot, true) : nullptr;
+    unlock_context(context);
+
+    if (vhf == nullptr) {
+      return status;
+    }
+    std::ignore = VhfReadReportSubmit(vhf, &slot.read_transfer);
   }
-  unlock_context(context);
-  submitted.owned = nullptr;
-  submitted.vhf = nullptr;
-  return status;
 }
 
 // Hands one report to VHF if it can take it now, otherwise leaves it queued for
@@ -898,19 +888,19 @@ NTSTATUS pump_report(
   const ULONG length,
   const UCHAR report_id,
   const lvg::driver::report_kind kind) noexcept {
-  submitted_report submitted {};
+  VHFHANDLE vhf = nullptr;
 
   lock_context(context);
   // pump_report_locked refuses with STATUS_DEVICE_NOT_READY unless the slot
   // accepts VHF callbacks (accepts_vhf_callbacks): a Starting slot whose handle
   // is published already services reports, a draining one no longer does.
-  const NTSTATUS queued = pump_report_locked(context, slot, data, length, report_id, kind, &submitted);
+  const NTSTATUS queued = pump_report_locked(context, slot, data, length, report_id, kind, &vhf);
   unlock_context(context);
 
-  if (!NT_SUCCESS(queued) || submitted.owned == nullptr) {
+  if (!NT_SUCCESS(queued) || vhf == nullptr) {
     return queued;
   }
-  return submit_taken(context, slot, submitted);
+  return submit_taken(context, slot, vhf);
 }
 
 // VHF can accept another report. Drain one, preferring initialization replies,
@@ -921,26 +911,12 @@ void evt_vhf_ready_for_next_report(PVOID vhf_client_context) {
     return;
   }
 
-  submitted_report submitted {};
+  VHFHANDLE vhf = nullptr;
   auto *const context = slot->parent;
   lock_context(context);
   if (accepts_vhf_callbacks(*slot)) {
     slot->pump.set_ready();
-    const lvg::driver::report_buffer *const taken = slot->pump.acquire_in_flight();
-    if (taken != nullptr) {
-      lvg::driver::report_buffer mutable_copy = *taken;
-      mark_sc26_report_taken(context, *slot, mutable_copy, true);
-      submitted.owned = taken;
-      submitted.snapshot = mutable_copy;
-      submitted.transfer = HID_XFER_PACKET{
-        submitted.snapshot.data,
-        submitted.snapshot.length,
-        submitted.snapshot.report_id
-      };
-      submitted.vhf = slot->vhf;
-      slot->read_transfer = submitted.transfer;
-      ++slot->submits_in_flight;
-    }
+    vhf = take_report_locked(context, *slot, true);
     if (context->sc26_timer_parked && slot->have_last_input &&
         is_steam_controller(slot->selected_profile)) {
       // The reader is back (Steam reopened the device, or the HID child
@@ -950,8 +926,8 @@ void evt_vhf_ready_for_next_report(PVOID vhf_client_context) {
   }
   unlock_context(context);
 
-  if (submitted.owned != nullptr) {
-    std::ignore = submit_taken(context, *slot, submitted);
+  if (vhf != nullptr) {
+    std::ignore = submit_taken(context, *slot, vhf);
   }
 }
 
@@ -1036,15 +1012,15 @@ void evt_vhf_ready_for_next_report(PVOID vhf_client_context) {
     lvg::driver::sc26_tick(&slot.sc26, now_us());
     const lvg::driver::sc26_input_report report =
       lvg::driver::encode_sc26_input(slot.last_input, &slot.sc26);
-    submitted_report submitted {};
+    VHFHANDLE vhf = nullptr;
     const NTSTATUS queued = pump_report_locked(context, slot, &report, sizeof(report),
                                                lvg::driver::k_sc26_input_report_id, kind,
-                                               &submitted);
+                                               &vhf);
     unlock_context(context);
-    if (!NT_SUCCESS(queued) || submitted.owned == nullptr) {
+    if (!NT_SUCCESS(queued) || vhf == nullptr) {
       return queued;
     }
-    return submit_taken(context, slot, submitted);
+    return submit_taken(context, slot, vhf);
   }
   if (slot.selected_profile != lvg::profile::switch_pro) {
     return submit_playstation_report(context, slot, kind);
@@ -1351,18 +1327,18 @@ void evt_vhf_ready_for_next_report(PVOID vhf_client_context) {
     if (start_keepalive) {
       context->sc26_timer_running = true;
     }
-    submitted_report submitted {};
+    VHFHANDLE vhf = nullptr;
     const NTSTATUS queued = pump_report_locked(context, slot, &sc26_report, sizeof(sc26_report),
                                                lvg::driver::k_sc26_input_report_id, sc26_kind,
-                                               &submitted);
+                                               &vhf);
     unlock_context(context);
     if (start_keepalive) {
       // Started outside the lock: the worker takes state_lock on every tick.
       start_sc26_keepalive(context);
     }
     NTSTATUS sc26_status = queued;
-    if (NT_SUCCESS(queued) && submitted.owned != nullptr) {
-      sc26_status = submit_taken(context, slot, submitted);
+    if (NT_SUCCESS(queued) && vhf != nullptr) {
+      sc26_status = submit_taken(context, slot, vhf);
     }
     unlock_lifetime(context);
     return sc26_status;
@@ -2067,7 +2043,7 @@ void evt_pid_tick(WDFTIMER timer) {
 bool sc26_keepalive_tick(device_context *const context) noexcept {
   struct pending_submit {
     controller_slot *slot;
-    submitted_report submitted;
+    VHFHANDLE vhf;
   } pending[lvg::k_max_controllers] {};
   std::size_t count = 0;
   bool any_active = false;
@@ -2117,8 +2093,8 @@ bool sc26_keepalive_tick(device_context *const context) noexcept {
       const auto status = pump_report_locked(context, slot,
         resend_due ? &report : nullptr, resend_due ? static_cast<ULONG>(sizeof(report)) : 0,
         lvg::driver::k_sc26_input_report_id, lvg::driver::report_kind::continuous,
-        &item.submitted, false);
-      if (NT_SUCCESS(status) && item.submitted.owned != nullptr) {
+        &item.vhf, false);
+      if (NT_SUCCESS(status) && item.vhf != nullptr) {
         item.slot = &slot;
         ++count;
       }
@@ -2136,7 +2112,7 @@ bool sc26_keepalive_tick(device_context *const context) noexcept {
   }
   unlock_context(context);
   for (std::size_t i = 0; i < count; ++i) {
-    std::ignore = submit_taken(context, *pending[i].slot, pending[i].submitted);
+    std::ignore = submit_taken(context, *pending[i].slot, pending[i].vhf);
   }
   return any_active;
 }

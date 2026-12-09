@@ -429,12 +429,26 @@ void test_reentrant_reads() {
       // Queued priority reply must not overwrite the retained packet/payload.
       CHECK(output(slot_of(h)) == STATUS_SUCCESS);
       CHECK(submits == 1); retained_unchanged(h);
+      UCHAR command[] {lvg::driver::k_switch_usb_command_id, lvg::driver::k_switch_usb_request_status};
+      HID_XFER_PACKET packet {command, sizeof(command), command[0]};
+      CHECK(call(evt_vhf_write_report, slot_of(h), &packet) == STATUS_SUCCESS);
+      CHECK(submits == 1); retained_unchanged(h);
+
       bool reentered = false;
       on_submit = [&](VHFHANDLE submitted) {
-        if (!reentered) { reentered = true; ready(submitted); }
+        if (reentered) return;
+        reentered = true;
+        ready(submitted);
+        // The next reply is queued, but the current submit still owns its packet.
+        CHECK(submits == 2);
+        const auto &transfer = slot_of(submitted).read_transfer;
+        CHECK(transfer.reportBuffer != nullptr && transfer.reportBufferLen >= 2 &&
+              transfer.reportBuffer[1] == lvg::driver::k_switch_usb_handshake);
       };
       ready(h);
-      CHECK(reentered); CHECK(submits == 2);
+      CHECK(reentered); CHECK(submits == 3);
+      CHECK(h->bytes.size() >= 2 && h->bytes[1] == lvg::driver::k_switch_usb_request_status);
+      retained_unchanged(h);
       // Operation completion can itself reenter a registered callback.
       bool completed = false;
       on_complete = [&] {
@@ -663,6 +677,7 @@ NTSTATUS VhfAsyncOperationComplete(VHFOPERATIONHANDLE op, NTSTATUS status) {
 NTSTATUS VhfReadReportSubmit(VHFHANDLE h, PHID_XFER_PACKET packet) {
   ++submits; boundary(slot_of(h)); CHECK(!h->deleted); CHECK(!h->deleting);
   CHECK(h->credit); h->credit = false;
+  CHECK(packet == &slot_of(h).read_transfer);
   CHECK(packet->reportBuffer != nullptr); CHECK(packet->reportBufferLen <= 64);
   h->retained = packet; h->packet = *packet;
   h->bytes.assign(packet->reportBuffer, packet->reportBuffer + packet->reportBufferLen);
