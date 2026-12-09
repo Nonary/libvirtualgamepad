@@ -1012,7 +1012,7 @@ inline void put_le32(std::uint8_t *p, const std::uint32_t v) noexcept {
 [[nodiscard]] inline std::size_t get_feature(std::uint8_t *buffer, const std::size_t capacity,
                                              const feature_state &fs) noexcept {
   if (buffer == nullptr || capacity < feature_report_size) return 0;
-  std::memset(buffer, 0, capacity);
+  std::memset(buffer, 0, feature_report_size);
   if (fs.have_reply) {
     std::memcpy(buffer, fs.reply, feature_report_size);
   } else {
