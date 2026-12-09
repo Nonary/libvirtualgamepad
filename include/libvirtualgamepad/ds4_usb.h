@@ -88,6 +88,7 @@ inline void fill_pairing(std::uint8_t *buffer, const std::array<std::uint8_t, 6>
   buffer[7] = 0x08;
   buffer[8] = 0x25;
   buffer[9] = 0x00;
+  std::memset(buffer + 10, 0, 6);
 }
 
 // Return the actual wire length, not the caller's maximum HID feature size.
@@ -102,7 +103,7 @@ inline std::size_t get_feature(std::uint8_t id, std::uint8_t *buffer,
     case firmware_id: length = firmware.size(); break;
     default: return 0;
   }
-  if (buffer == nullptr || capacity < length) return 0;
+  if (buffer == nullptr || length == 0 || capacity < length) return 0;
   std::memset(buffer, 0, capacity);
   buffer[0] = id;
   switch (id) {

@@ -8,6 +8,7 @@ namespace lvg::driver {
 // Return a stop key including both report family and actuator mask.
 // Keep families distinct: do not assume their hardware stop effects are interchangeable.
 inline unsigned steam_haptic_stop_key(const unsigned char *report, unsigned length) {
+    if (report == nullptr || length == 0) return 0;
     if (length >= 10 && report[0] == 0x80 &&
             report[4] == 0 && report[5] == 0 && report[7] == 0 && report[8] == 0) {
         return (0x80u << 2) | 3;

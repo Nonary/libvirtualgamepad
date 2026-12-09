@@ -183,8 +183,8 @@ struct controller_slot {
   // the feature channel's unknown commands.
   std::uint32_t haptic_evicted;
   std::uint32_t settings_evicted;
-  // Submissions that copied `vhf` under state_lock and are still inside
-  // VhfReadReportSubmit. Teardown nulls `vhf`, waits for zero, then deletes:
+  // A report reserved under state_lock until VhfReadReportSubmit returns.
+  // Teardown nulls `vhf`, waits for zero, then deletes:
   // VhfDelete only waits for VHF's own callbacks, not for the keep-alive
   // worker or an IOCTL that already holds the handle.
   std::uint32_t submits_in_flight;
@@ -215,7 +215,8 @@ struct controller_slot {
   // leave a polling application spinning.
   lvg::driver::report_pump pump;
   // Both the packet and its pump-owned payload survive submission until VHF
-  // grants the next read. They must also survive until VhfDelete completes.
+  // grants the next read and VhfReadReportSubmit has returned. Teardown keeps
+  // them valid through VhfDelete.
   HID_XFER_PACKET read_transfer;
   // VHF does not copy these, so they live for as long as the child does.
   GUID container_id;
@@ -801,9 +802,30 @@ void wait_for_submits(device_context *const context, controller_slot &slot) noex
   }
 }
 
+// Caller holds state_lock and has checked accepts_vhf_callbacks. A readiness
+// callback during a submit grants credit but leaves the packet untouched.
+[[nodiscard]] VHFHANDLE take_report_locked(
+  device_context *const context,
+  controller_slot &slot,
+  const bool rearm_keepalive) noexcept {
+  if (slot.submits_in_flight != 0) {
+    return nullptr;
+  }
+
+  auto *const taken = slot.pump.take();
+  if (taken == nullptr) {
+    return nullptr;
+  }
+
+  mark_sc26_report_taken(context, slot, *taken, rearm_keepalive);
+  slot.read_transfer = {taken->data, taken->length, taken->report_id};
+  ++slot.submits_in_flight;
+  return slot.vhf;
+}
+
 // The queueing half of pump_report, for a caller that already holds
-// state_lock: queues `data` (if any) and takes the next report VHF can accept
-// into `next`, capturing the handle and counting the submission in flight. The
+// state_lock: queues `data` (if any) and takes the next report VHF can accept,
+// capturing the handle and counting the submission in flight. The
 // caller releases the lock and finishes with submit_taken(). Encoding and
 // queueing under one lock hold keeps a resend of older state from landing
 // behind a newer input that was encoded in between. A Steam Controller state
@@ -819,32 +841,16 @@ void wait_for_submits(device_context *const context, controller_slot &slot) noex
   const ULONG length,
   const UCHAR report_id,
   const lvg::driver::report_kind kind,
-  lvg::driver::report_buffer *const next,
-  bool *const have_next,
-  VHFHANDLE *const vhf,
+  VHFHANDLE *const out_vhf,
   const bool rearm_keepalive = true) noexcept {
-  *have_next = false;
-  *vhf = nullptr;
+  *out_vhf = nullptr;
   if (!accepts_vhf_callbacks(slot)) {
     return STATUS_DEVICE_NOT_READY;
   }
   if (data != nullptr) {
     std::ignore = slot.pump.enqueue(data, length, report_id, kind);
   }
-  // The pump keeps the taken report in storage VHF may still read from after
-  // VhfReadReportSubmit returns (deferred reads); the slot's packet points at
-  // that storage, never at a copy on a caller's stack. `*next` is a copy for
-  // the caller's bookkeeping only.
-  lvg::driver::report_buffer *const taken = slot.pump.take();
-  *have_next = taken != nullptr;
-  if (*have_next) {
-    // Stamp the buffer that goes on the wire, then copy it for the caller.
-    mark_sc26_report_taken(context, slot, *taken, rearm_keepalive);
-    *next = *taken;
-    slot.read_transfer = {taken->data, taken->length, taken->report_id};
-    *vhf = slot.vhf;
-    ++slot.submits_in_flight;
-  }
+  *out_vhf = take_report_locked(context, slot, rearm_keepalive);
   return STATUS_SUCCESS;
 }
 
@@ -852,23 +858,21 @@ void wait_for_submits(device_context *const context, controller_slot &slot) noex
 NTSTATUS submit_taken(
   device_context *const context,
   controller_slot &slot,
-  const lvg::driver::report_buffer &next,
-  const VHFHANDLE vhf) noexcept {
-  // VHF reads the pump-owned buffer behind slot.read_transfer, set under the
-  // lock by pump_report_locked(); it stays valid until the next readiness
-  // callback. `next` is the caller's bookkeeping copy.
-  static_cast<void>(next);
+  VHFHANDLE vhf) noexcept {
   const NTSTATUS status = VhfReadReportSubmit(vhf, &slot.read_transfer);
-  lock_context(context);
-  --slot.submits_in_flight;
-  if (!NT_SUCCESS(status)) {
-    // Only VHF's callback may grant another submission: manufacturing
-    // readiness here could overwrite a read VHF still holds. The keep-alive
-    // tick parks on !ready and evt_vhf_ready_for_next_report un-parks it, so
-    // there is nothing to re-arm here either.
+  for (;;) {
+    lock_context(context);
+    --slot.submits_in_flight;
+    // Consume any credit granted during the call before dropping the lock.
+    // With no credit, the pump retains the packet payload for deferred reads.
+    vhf = accepts_vhf_callbacks(slot) ? take_report_locked(context, slot, true) : nullptr;
+    unlock_context(context);
+
+    if (vhf == nullptr) {
+      return status;
+    }
+    std::ignore = VhfReadReportSubmit(vhf, &slot.read_transfer);
   }
-  unlock_context(context);
-  return status;
 }
 
 // Hands one report to VHF if it can take it now, otherwise leaves it queued for
@@ -884,21 +888,19 @@ NTSTATUS pump_report(
   const ULONG length,
   const UCHAR report_id,
   const lvg::driver::report_kind kind) noexcept {
-  lvg::driver::report_buffer next {};
-  bool have_next = false;
   VHFHANDLE vhf = nullptr;
 
   lock_context(context);
   // pump_report_locked refuses with STATUS_DEVICE_NOT_READY unless the slot
   // accepts VHF callbacks (accepts_vhf_callbacks): a Starting slot whose handle
   // is published already services reports, a draining one no longer does.
-  const NTSTATUS queued = pump_report_locked(context, slot, data, length, report_id, kind, &next, &have_next, &vhf);
+  const NTSTATUS queued = pump_report_locked(context, slot, data, length, report_id, kind, &vhf);
   unlock_context(context);
 
-  if (!NT_SUCCESS(queued) || !have_next) {
+  if (!NT_SUCCESS(queued) || vhf == nullptr) {
     return queued;
   }
-  return submit_taken(context, slot, next, vhf);
+  return submit_taken(context, slot, vhf);
 }
 
 // VHF can accept another report. Drain one, preferring initialization replies,
@@ -909,23 +911,12 @@ void evt_vhf_ready_for_next_report(PVOID vhf_client_context) {
     return;
   }
 
-  lvg::driver::report_buffer next {};
-  bool have_next = false;
   VHFHANDLE vhf = nullptr;
-
   auto *const context = slot->parent;
   lock_context(context);
   if (accepts_vhf_callbacks(*slot)) {
     slot->pump.set_ready();
-    lvg::driver::report_buffer *const taken = slot->pump.take();
-    have_next = taken != nullptr;
-    if (have_next) {
-      mark_sc26_report_taken(context, *slot, *taken, true);
-      next = *taken;
-      slot->read_transfer = {taken->data, taken->length, taken->report_id};
-      vhf = slot->vhf;
-      ++slot->submits_in_flight;
-    }
+    vhf = take_report_locked(context, *slot, true);
     if (context->sc26_timer_parked && slot->have_last_input &&
         is_steam_controller(slot->selected_profile)) {
       // The reader is back (Steam reopened the device, or the HID child
@@ -935,8 +926,8 @@ void evt_vhf_ready_for_next_report(PVOID vhf_client_context) {
   }
   unlock_context(context);
 
-  if (have_next) {
-    std::ignore = submit_taken(context, *slot, next, vhf);
+  if (vhf != nullptr) {
+    std::ignore = submit_taken(context, *slot, vhf);
   }
 }
 
@@ -1021,17 +1012,15 @@ void evt_vhf_ready_for_next_report(PVOID vhf_client_context) {
     lvg::driver::sc26_tick(&slot.sc26, now_us());
     const lvg::driver::sc26_input_report report =
       lvg::driver::encode_sc26_input(slot.last_input, &slot.sc26);
-    lvg::driver::report_buffer next {};
-    bool have_next = false;
     VHFHANDLE vhf = nullptr;
     const NTSTATUS queued = pump_report_locked(context, slot, &report, sizeof(report),
                                                lvg::driver::k_sc26_input_report_id, kind,
-                                               &next, &have_next, &vhf);
+                                               &vhf);
     unlock_context(context);
-    if (!NT_SUCCESS(queued) || !have_next) {
+    if (!NT_SUCCESS(queued) || vhf == nullptr) {
       return queued;
     }
-    return submit_taken(context, slot, next, vhf);
+    return submit_taken(context, slot, vhf);
   }
   if (slot.selected_profile != lvg::profile::switch_pro) {
     return submit_playstation_report(context, slot, kind);
@@ -1185,7 +1174,11 @@ void evt_vhf_ready_for_next_report(PVOID vhf_client_context) {
     // "full circle" calibration step stalled over the stream and passed against
     // the probe at the same rate and value cadence; the burst timing was the
     // one stream property left (2026-10-08, probe --burst stages it).
-    if (context->sc26_keepalive_timer == nullptr || !context->sc26_timer_running) {
+    lock_context(context);
+    const bool need_immediate_submit =
+        context->sc26_keepalive_timer == nullptr || !context->sc26_timer_running;
+    unlock_context(context);
+    if (need_immediate_submit) {
       // No worker to carry the sample (the timer or its event could not be created, or
       // no state report has started the cadence yet): send it now rather than leave the
       // IMU frozen until the next input state change.
@@ -1334,20 +1327,18 @@ void evt_vhf_ready_for_next_report(PVOID vhf_client_context) {
     if (start_keepalive) {
       context->sc26_timer_running = true;
     }
-    lvg::driver::report_buffer next {};
-    bool have_next = false;
     VHFHANDLE vhf = nullptr;
     const NTSTATUS queued = pump_report_locked(context, slot, &sc26_report, sizeof(sc26_report),
                                                lvg::driver::k_sc26_input_report_id, sc26_kind,
-                                               &next, &have_next, &vhf);
+                                               &vhf);
     unlock_context(context);
     if (start_keepalive) {
       // Started outside the lock: the worker takes state_lock on every tick.
       start_sc26_keepalive(context);
     }
     NTSTATUS sc26_status = queued;
-    if (NT_SUCCESS(queued) && have_next) {
-      sc26_status = submit_taken(context, slot, next, vhf);
+    if (NT_SUCCESS(queued) && vhf != nullptr) {
+      sc26_status = submit_taken(context, slot, vhf);
     }
     unlock_lifetime(context);
     return sc26_status;
@@ -1685,235 +1676,170 @@ void evt_vhf_write_report(
   VHFOPERATIONHANDLE operation_handle,
   PVOID,
   PHID_XFER_PACKET transfer) {
+  using namespace lvg::driver;
+
   auto *const slot = static_cast<controller_slot *>(vhf_client_context);
   NTSTATUS status = STATUS_INVALID_DEVICE_REQUEST;
-  bool arm_tick = false;
 
-  if (slot != nullptr && slot->parent != nullptr && transfer != nullptr &&
-      is_steam_controller(slot->selected_profile)) {
+  if (slot != nullptr && slot->parent != nullptr && transfer != nullptr) {
     auto *const context = slot->parent;
-    std::uint8_t ack[6] {};
-    std::size_t ack_size = 0;
+    bool arm_pid_tick = false;
+    std::uint8_t sc26_ack[6] {};
+    std::size_t sc26_ack_size = 0;
+    bool sc26_send_ack = false;
+    switch_usb_reply switch_usb_reply_pkt {};
+    bool switch_queued_reply = false;
+    bool switch_send_priority = false;
+    VHFHANDLE vhf_for_aside = nullptr;
+
     lock_context(context);
     if (!accepts_vhf_callbacks(*slot)) {
       status = STATUS_DEVICE_NOT_READY;
     } else {
-      lvg::feedback_event event {};
-      if (transfer->reportBuffer != nullptr &&
-          lvg::driver::apply_sc26_output(transfer->reportBuffer, transfer->reportBufferLen,
-                                         slot->controller_id, &slot->sc26, &event)) {
-        // Preserve explicit actuator stops under backpressure. Ordinary repeated
-        // effects remain ordered; an equivalent newer stop moves to the tail.
-        // Cannot refuse at the production capacity (see the static_assert): the
-        // ring always has an evictable ordinary effect when every stop is pending.
-        std::ignore = lvg::driver::enqueue_haptic(slot->haptic_queue, slot->haptic_head, slot->haptic_count, event,
-                                                  &slot->haptic_evicted);
-        ack_size = lvg::sc26_usb::encode_haptic_ack(transfer->reportBuffer, transfer->reportBufferLen,
-                                                    ack, sizeof(ack));
+      const auto profile = slot->selected_profile;
+      const bool ff_enabled = slot->force_feedback;
+
+      if (is_steam_controller(profile)) {
+        lvg::feedback_event event {};
+        if (transfer->reportBuffer != nullptr &&
+            apply_sc26_output(transfer->reportBuffer, transfer->reportBufferLen,
+            slot->controller_id, &slot->sc26, &event)) {
+          // Preserve explicit actuator stops under backpressure. Ordinary repeated
+          // effects remain ordered; an equivalent newer stop moves to the tail.
+          // Cannot refuse at the production capacity (see the static_assert): the
+          // ring always has an evictable ordinary effect when every stop is pending.
+          std::ignore = enqueue_haptic(slot->haptic_queue, slot->haptic_head,
+                                       slot->haptic_count, event, &slot->haptic_evicted);
+          sc26_ack_size = lvg::sc26_usb::encode_haptic_ack(transfer->reportBuffer, transfer->reportBufferLen,
+                                                           sc26_ack, sizeof(sc26_ack));
+          sc26_send_ack = sc26_ack_size != 0 && slot->vhf != nullptr;
+          vhf_for_aside = slot->vhf;
+          status = STATUS_SUCCESS;
+        } else if (transfer->reportBuffer != nullptr && transfer->reportBufferLen > 0 &&
+                   transfer->reportBuffer[0] > lvg::sc26_usb::haptic_script_id &&
+                   lvg::sc26_usb::is_output_report(transfer->reportBuffer[0])) {
+          // One of the 0x86..0x89 reports the real descriptor declares (purpose
+          // unknown, never seen): nothing to forward, but refusing them would
+          // make Steam log write failures.
+          status = STATUS_SUCCESS;
+        } else {
+          status = STATUS_INVALID_PARAMETER;
+        }
+      } else if (profile == lvg::profile::switch_pro) {
+        // Rumble rides along with the subcommand reports as well as arriving on
+        // its own, so decode it before deciding what to answer.
+        lvg::playstation_output_feedback rumble {};
+        if (transfer->reportBuffer != nullptr &&
+            decode_switch_rumble(transfer->reportBuffer, transfer->reportBufferLen, &rumble)) {
+          slot->feedback = encode_playstation_feedback(slot->controller_id, rumble);
+          slot->feedback_pending = true;
+        }
+
+        if (transfer->reportId == k_switch_usb_command_id) {
+          if (handle_switch_usb_command(transfer->reportBuffer, transfer->reportBufferLen,
+              &slot->switch_pro, &switch_usb_reply_pkt) != 0) {
+            switch_queued_reply = slot->pump.enqueue(&switch_usb_reply_pkt, sizeof(switch_usb_reply_pkt),
+                                                     k_switch_usb_reply_id, report_kind::priority);
+          }
+        } else if (transfer->reportId == k_switch_rumble_subcommand_id) {
+          // Queue both replies under the state lock, so a concurrent input
+          // update cannot put stale state behind the mode acknowledgement.
+          switch_queued_reply = queue_switch_subcommand_reply(transfer->reportBuffer, transfer->reportBufferLen,
+                                                              slot->last_input, &slot->switch_pro, slot->pump);
+        }
+        switch_send_priority = switch_queued_reply && slot->vhf != nullptr;
+        vhf_for_aside = slot->vhf;
         status = STATUS_SUCCESS;
-      } else if (transfer->reportBuffer != nullptr && transfer->reportBufferLen > 0 &&
-                 transfer->reportBuffer[0] > lvg::sc26_usb::haptic_script_id &&
-                 lvg::sc26_usb::is_output_report(transfer->reportBuffer[0])) {
-        // One of the 0x86..0x89 reports the real descriptor declares (purpose
-        // unknown, never seen): nothing to forward, but refusing them would
-        // make Steam log write failures.
-        status = STATUS_SUCCESS;
-      } else {
-        status = STATUS_INVALID_PARAMETER;
+      } else if (is_playstation(profile)) {
+        lvg::playstation_output_feedback feedback = slot->playstation_feedback;
+        bool decoded = false;
+
+        if (profile == lvg::profile::dualshock_4) {
+          ds4_output_report output {};
+          if (transfer->reportBuffer != nullptr &&
+              transfer->reportBufferLen >= sizeof(output)) {
+            std::memcpy(&output, transfer->reportBuffer, sizeof(output));
+            decoded = apply_ds4_output(output, &feedback);
+          }
+        } else if (transfer->reportBuffer != nullptr && transfer->reportBufferLen > 0) {
+          ds5_output_report output {};
+          const auto *const data = transfer->reportBuffer;
+          const auto length = transfer->reportBufferLen;
+          if (data[0] == k_ds5_output_report_id && length >= sizeof(output)) {
+            std::memcpy(&output, data, sizeof(output));
+            decoded = apply_ds5_output(output, &feedback);
+          } else if (data[0] == k_ds5_output_report_id_bt &&
+                     length >= 3 + sizeof(output) - 1) {
+            // libScePad writes report 0x31 when HID advertises a Bluetooth-sized
+            // output. The common payload starts after id, seq, and tag 0x10.
+            output.report_id = k_ds5_output_report_id;
+            std::memcpy(reinterpret_cast<std::uint8_t *>(&output) + 1, data + 3,
+                        sizeof(output) - 1);
+            decoded = apply_ds5_output(output, &feedback);
+          }
+        }
+
+        if (!decoded) {
+          status = STATUS_INVALID_PARAMETER;
+        } else {
+          slot->playstation_feedback = feedback;
+          slot->feedback = encode_playstation_feedback(slot->controller_id, feedback);
+          slot->feedback_pending = true;  // Coalesce to the current actuator state.
+          status = STATUS_SUCCESS;
+        }
+      } else if (is_xbox(profile)) {
+        status = apply_xbox_output(slot, transfer);
+      } else if (ff_enabled && transfer->reportId != k_generic_output_report_id) {
+        status = apply_pid_output(slot, transfer);
+        if (NT_SUCCESS(status)) {
+          publish_pid_rumble(slot);
+          arm_pid_tick = slot->pid.needs_tick();
+        }
+      } else if (transfer->reportId == k_generic_output_report_id &&
+                 transfer->reportBuffer != nullptr &&
+                 transfer->reportBufferLen >= sizeof(generic_output_report)) {
+        generic_output_report output {};
+        std::memcpy(&output, transfer->reportBuffer, sizeof(output));
+        if (output.report_id != k_generic_output_report_id) {
+          status = STATUS_INVALID_PARAMETER;
+        } else if (profile == lvg::profile::generic_hid ||
+                   profile == lvg::profile::generic_pid) {
+          slot->feedback = encode_generic_feedback(slot->controller_id, output);
+          slot->feedback_pending = true;  // Coalesce to the current controller state.
+          status = STATUS_SUCCESS;
+        } else {
+          status = STATUS_INVALID_DEVICE_REQUEST;
+        }
       }
     }
-    const VHFHANDLE vhf = slot->vhf;
     unlock_context(context);
+
+    static_cast<void>(vhf_for_aside);
 
     // The unit answers a stop pulse on the input pipe. Submitting from inside
     // the callback is safe without the lifetime gate (see the Switch reply
     // below). An aside: ordered after any button change already waiting, but
     // it must not discard the pending state snapshot the way a transition does.
-    if (ack_size != 0 && vhf != nullptr) {
-      std::ignore = pump_report(context, *slot, ack, static_cast<ULONG>(ack_size),
+    if (sc26_send_ack) {
+      std::ignore = pump_report(context, *slot, sc26_ack, static_cast<ULONG>(sc26_ack_size),
                                 lvg::sc26_usb::haptic_ack_report_id,
-                                lvg::driver::report_kind::aside);
+                                report_kind::aside);
     }
-    if (operation_handle != nullptr) {
-      VhfAsyncOperationComplete(operation_handle, status);
-    }
-    return;
-  }
-
-  if (slot != nullptr && slot->parent != nullptr && transfer != nullptr &&
-      slot->selected_profile == lvg::profile::switch_pro) {
-    using namespace lvg::driver;
-
-    auto *const context = slot->parent;
-    switch_usb_reply usb_reply {};
-    bool queued_reply = false;
-
-    lock_context(context);
-    if (!accepts_vhf_callbacks(*slot)) {
-      status = STATUS_DEVICE_NOT_READY;
-    } else {
-      // Rumble rides along with the subcommand reports as well as arriving on
-      // its own, so decode it before deciding what to answer.
-      lvg::playstation_output_feedback rumble {};
-      if (transfer->reportBuffer != nullptr &&
-          decode_switch_rumble(transfer->reportBuffer, transfer->reportBufferLen, &rumble)) {
-        slot->feedback = encode_playstation_feedback(slot->controller_id, rumble);
-        slot->feedback_pending = true;
-      }
-
-      if (transfer->reportId == k_switch_usb_command_id) {
-        if (handle_switch_usb_command(transfer->reportBuffer, transfer->reportBufferLen,
-                                      &slot->switch_pro, &usb_reply) != 0) {
-          queued_reply = slot->pump.enqueue(&usb_reply, sizeof(usb_reply),
-                                            k_switch_usb_reply_id, report_kind::priority);
-        }
-      } else if (transfer->reportId == k_switch_rumble_subcommand_id) {
-        // Queue both replies under the state lock, so a concurrent input
-        // update cannot put stale state behind the mode acknowledgement.
-        queued_reply = queue_switch_subcommand_reply(
-          transfer->reportBuffer, transfer->reportBufferLen,
-          slot->last_input, &slot->switch_pro, slot->pump);
-      }
-      status = STATUS_SUCCESS;
-    }
-    const VHFHANDLE vhf = slot->vhf;
-    unlock_context(context);
 
     // This controller answers commands on the input pipe, so a reply is a read
     // report rather than an operation result. Submitting it from inside the
     // callback is safe without the lifetime gate: VhfDelete waits for this
     // callback to return, so the handle cannot go away underneath it, and
     // taking the gate here would deadlock against that wait.
-    if (NT_SUCCESS(status) && queued_reply && vhf != nullptr) {
+    if (switch_send_priority) {
       // A host blocked on a handshake reply is not streaming yet, so this goes
       // ahead of any controller state already waiting.
-      std::ignore = pump_report(context, *slot, nullptr, 0, 0,
-                                lvg::driver::report_kind::priority);
+      std::ignore = pump_report(context, *slot, nullptr, 0, 0, report_kind::priority);
     }
-
-    if (operation_handle != nullptr) {
-      VhfAsyncOperationComplete(operation_handle, status);
-    }
-    return;
-  }
-
-  if (slot != nullptr && slot->parent != nullptr && transfer != nullptr &&
-      is_playstation(slot->selected_profile)) {
-    using namespace lvg::driver;
-
-    auto *const context = slot->parent;
-    lock_context(context);
-    lvg::playstation_output_feedback feedback = slot->playstation_feedback;
-    bool decoded = false;
-
-    if (slot->selected_profile == lvg::profile::dualshock_4) {
-      ds4_output_report output {};
-      if (transfer->reportBuffer != nullptr &&
-          transfer->reportBufferLen >= sizeof(output)) {
-        std::memcpy(&output, transfer->reportBuffer, sizeof(output));
-        decoded = apply_ds4_output(output, &feedback);
-      }
-    } else if (transfer->reportBuffer != nullptr && transfer->reportBufferLen > 0) {
-      ds5_output_report output {};
-      const auto *const data = transfer->reportBuffer;
-      const auto length = transfer->reportBufferLen;
-      if (data[0] == k_ds5_output_report_id && length >= sizeof(output)) {
-        std::memcpy(&output, data, sizeof(output));
-        decoded = apply_ds5_output(output, &feedback);
-      } else if (data[0] == k_ds5_output_report_id_bt &&
-                 length >= 3 + sizeof(output) - 1) {
-        // libScePad writes report 0x31 when HID advertises a Bluetooth-sized
-        // output. The common payload starts after id, seq, and tag 0x10.
-        output.report_id = k_ds5_output_report_id;
-        std::memcpy(reinterpret_cast<std::uint8_t *>(&output) + 1, data + 3,
-                    sizeof(output) - 1);
-        decoded = apply_ds5_output(output, &feedback);
-      }
-    }
-
-    if (!accepts_vhf_callbacks(*slot)) {
-      status = STATUS_DEVICE_NOT_READY;
-    } else if (!decoded) {
-      status = STATUS_INVALID_PARAMETER;
-    } else {
-      slot->playstation_feedback = feedback;
-      slot->feedback = encode_playstation_feedback(slot->controller_id, feedback);
-      slot->feedback_pending = true;  // Coalesce to the current actuator state.
-      status = STATUS_SUCCESS;
-    }
-    unlock_context(context);
-
-    if (operation_handle != nullptr) {
-      VhfAsyncOperationComplete(operation_handle, status);
-    }
-    return;
-  }
-
-  if (slot != nullptr && slot->parent != nullptr && transfer != nullptr &&
-      is_xbox(slot->selected_profile)) {
-    auto *const context = slot->parent;
-    lock_context(context);
-    if (accepts_vhf_callbacks(*slot)) {
-      status = apply_xbox_output(slot, transfer);
-    } else {
-      status = STATUS_DEVICE_NOT_READY;
-    }
-    unlock_context(context);
-
-    if (operation_handle != nullptr) {
-      VhfAsyncOperationComplete(operation_handle, status);
-    }
-    return;
-  }
-
-  if (slot != nullptr && slot->parent != nullptr && transfer != nullptr &&
-      slot->force_feedback && transfer->reportId != k_generic_output_report_id) {
-    auto *const context = slot->parent;
-    lock_context(context);
-    if (accepts_vhf_callbacks(*slot)) {
-      status = apply_pid_output(slot, transfer);
-      if (NT_SUCCESS(status)) {
-        publish_pid_rumble(slot);
-        arm_tick = slot->pid.needs_tick();
-      }
-    } else {
-      status = STATUS_DEVICE_NOT_READY;
-    }
-    unlock_context(context);
 
     // Started outside the lock: the tick callback takes state_lock itself.
-    if (arm_tick && context->pid_timer != nullptr) {
+    if (arm_pid_tick && context->pid_timer != nullptr) {
       WdfTimerStart(context->pid_timer, WDF_REL_TIMEOUT_IN_MS(k_pid_tick_ms));
-    }
-
-    if (operation_handle != nullptr) {
-      VhfAsyncOperationComplete(operation_handle, status);
-    }
-    return;
-  }
-
-  if (slot != nullptr && slot->parent != nullptr && transfer != nullptr &&
-      transfer->reportId == k_generic_output_report_id &&
-      transfer->reportBuffer != nullptr &&
-      transfer->reportBufferLen >= sizeof(generic_output_report)) {
-    generic_output_report output {};
-    std::memcpy(&output, transfer->reportBuffer, sizeof(output));
-
-    if (output.report_id != k_generic_output_report_id) {
-      status = STATUS_INVALID_PARAMETER;
-    } else {
-      auto *const context = slot->parent;
-      lock_context(context);
-      if (accepts_vhf_callbacks(*slot) &&
-          (slot->selected_profile == lvg::profile::generic_hid ||
-           slot->selected_profile == lvg::profile::generic_pid)) {
-        slot->feedback = encode_generic_feedback(slot->controller_id, output);
-        slot->feedback_pending = true;  // Coalesce to the current controller state.
-        status = STATUS_SUCCESS;
-      } else {
-        status = STATUS_DEVICE_NOT_READY;
-      }
-      unlock_context(context);
     }
   }
 
@@ -1934,55 +1860,33 @@ void evt_vhf_get_feature(
   auto *const slot = static_cast<controller_slot *>(vhf_client_context);
   NTSTATUS status = STATUS_INVALID_DEVICE_REQUEST;
 
-  if (slot != nullptr && slot->parent != nullptr && transfer != nullptr &&
-      is_steam_controller(slot->selected_profile) && transfer->reportBuffer != nullptr) {
+  if (slot != nullptr && slot->parent != nullptr && transfer != nullptr && transfer->reportBuffer != nullptr) {
     auto *const context = slot->parent;
     lock_context(context);
     if (!accepts_vhf_callbacks(*slot)) {
       status = STATUS_DEVICE_NOT_READY;
-    } else {
-      const std::size_t written = fill_sc26_feature(
-        transfer->reportId, transfer->reportBuffer, transfer->reportBufferLen, slot->sc26);
+      unlock_context(context);
+      if (operation_handle != nullptr) {
+        VhfAsyncOperationComplete(operation_handle, status);
+      }
+      return;
+    }
+    const auto profile = slot->selected_profile;
+    const bool ff_enabled = slot->force_feedback;
+
+    if (is_steam_controller(profile)) {
+      const std::size_t written = fill_sc26_feature(transfer->reportId, transfer->reportBuffer,
+                                                    transfer->reportBufferLen, slot->sc26);
       status = written != 0 ? STATUS_SUCCESS
-             : transfer->reportId == k_sc26_features_report_id ? STATUS_BUFFER_TOO_SMALL
-                                                                : STATUS_INVALID_DEVICE_REQUEST;
-    }
-    unlock_context(context);
-
-    if (operation_handle != nullptr) {
-      VhfAsyncOperationComplete(operation_handle, status);
-    }
-    return;
-  }
-
-  if (slot != nullptr && slot->parent != nullptr && transfer != nullptr &&
-      is_playstation(slot->selected_profile) && transfer->reportBuffer != nullptr) {
-    auto *const context = slot->parent;
-    lock_context(context);
-    if (!accepts_vhf_callbacks(*slot)) {
-      status = STATUS_DEVICE_NOT_READY;
-    } else {
+        : transfer->reportId == k_sc26_features_report_id ? STATUS_BUFFER_TOO_SMALL
+        : STATUS_INVALID_DEVICE_REQUEST;
+    } else if (is_playstation(profile)) {
       const std::size_t written =
-        slot->selected_profile == lvg::profile::dualshock_4
-          ? fill_ds4_feature(transfer->reportId, transfer->reportBuffer, transfer->reportBufferLen, slot->ds4.features)
-          : fill_ds5_feature(transfer->reportId, transfer->reportBuffer, transfer->reportBufferLen, slot->ds5.features);
+        profile == lvg::profile::dualshock_4
+        ? fill_ds4_feature(transfer->reportId, transfer->reportBuffer, transfer->reportBufferLen, slot->ds4.features)
+        : fill_ds5_feature(transfer->reportId, transfer->reportBuffer, transfer->reportBufferLen, slot->ds5.features);
       status = written != 0 ? STATUS_SUCCESS : STATUS_INVALID_DEVICE_REQUEST;
-    }
-    unlock_context(context);
-
-    if (operation_handle != nullptr) {
-      VhfAsyncOperationComplete(operation_handle, status);
-    }
-    return;
-  }
-
-  if (slot != nullptr && slot->parent != nullptr && transfer != nullptr &&
-      slot->force_feedback && transfer->reportBuffer != nullptr) {
-    auto *const context = slot->parent;
-    lock_context(context);
-    if (!accepts_vhf_callbacks(*slot)) {
-      status = STATUS_DEVICE_NOT_READY;
-    } else {
+    } else if (ff_enabled) {
       switch (transfer->reportId) {
         case k_pid_block_load_report_id: {
           const pid_block_load_report report = slot->pid.block_load();
@@ -2037,70 +1941,50 @@ void evt_vhf_set_feature(
   auto *const slot = static_cast<controller_slot *>(vhf_client_context);
   NTSTATUS status = STATUS_INVALID_DEVICE_REQUEST;
 
-  if (slot != nullptr && slot->parent != nullptr && transfer != nullptr &&
-      is_steam_controller(slot->selected_profile)) {
+  if (slot != nullptr && slot->parent != nullptr && transfer != nullptr) {
     auto *const context = slot->parent;
     lock_context(context);
     if (!accepts_vhf_callbacks(*slot)) {
       status = STATUS_DEVICE_NOT_READY;
     } else {
-      const bool accepted = set_sc26_feature(transfer->reportId, transfer->reportBuffer,
-                                             transfer->reportBufferLen, &slot->sc26);
-      status = accepted ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
-      if (accepted && transfer->reportId == k_sc26_features_report_id) {
-        // A settings write also goes to the client, whole and in order, so a
-        // real controller behind it runs with Steam's settings.
-        lvg::feedback_event events[k_settings_events_per_write] {};
-        const std::size_t n = apply_sc26_settings(transfer->reportBuffer, transfer->reportBufferLen,
-                                                  slot->controller_id, events, k_settings_events_per_write);
-        for (std::size_t i = 0; i < n; ++i) {
-          enqueue_settings(slot->settings_queue, slot->settings_head, slot->settings_count, events[i],
-                           slot->settings_evicted);
+      const auto profile = slot->selected_profile;
+      const bool ff_enabled = slot->force_feedback;
+
+      if (is_steam_controller(profile)) {
+        const bool accepted = set_sc26_feature(transfer->reportId, transfer->reportBuffer,
+                                               transfer->reportBufferLen, &slot->sc26);
+        status = accepted ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
+        if (accepted && transfer->reportId == k_sc26_features_report_id) {
+          // A settings write also goes to the client, whole and in order, so a
+          // real controller behind it runs with Steam's settings.
+          lvg::feedback_event events[k_settings_events_per_write] {};
+          const std::size_t n = apply_sc26_settings(transfer->reportBuffer, transfer->reportBufferLen,
+                                                    slot->controller_id, events, k_settings_events_per_write);
+          for (std::size_t i = 0; i < n; ++i) {
+            enqueue_settings(slot->settings_queue, slot->settings_head,
+                             slot->settings_count, events[i], slot->settings_evicted);
+          }
+        }
+      } else if (is_playstation(profile)) {
+        const bool accepted = profile == lvg::profile::dualshock_4
+          ? lvg::ds4_usb::set_feature(transfer->reportId, transfer->reportBuffer,
+                                      transfer->reportBufferLen, slot->ds4.features)
+          : lvg::ds5_usb::set_feature(transfer->reportId, transfer->reportBuffer,
+                                      transfer->reportBufferLen, slot->ds5.features);
+        status = accepted ? STATUS_SUCCESS : STATUS_INVALID_DEVICE_REQUEST;
+      } else if (ff_enabled && transfer->reportId == k_pid_create_new_effect_report_id) {
+        pid_create_new_effect_report report {};
+        if (!read_pid_report(transfer, &report)) {
+          status = STATUS_INVALID_PARAMETER;
+        } else {
+          // A full pool is a normal answer, not a transport failure: the host
+          // learns about it by reading Block Load next.
+          static_cast<void>(slot->pid.create_new_effect(report));
+          status = STATUS_SUCCESS;
         }
       }
     }
     unlock_context(context);
-    if (operation_handle != nullptr) VhfAsyncOperationComplete(operation_handle, status);
-    return;
-  }
-
-  if (slot != nullptr && slot->parent != nullptr && transfer != nullptr &&
-      is_playstation(slot->selected_profile)) {
-    auto *const context = slot->parent;
-    lock_context(context);
-    if (!accepts_vhf_callbacks(*slot)) {
-      status = STATUS_DEVICE_NOT_READY;
-    } else {
-      const bool accepted = slot->selected_profile == lvg::profile::dualshock_4
-        ? lvg::ds4_usb::set_feature(transfer->reportId, transfer->reportBuffer,
-                                  transfer->reportBufferLen, slot->ds4.features)
-        : lvg::ds5_usb::set_feature(transfer->reportId, transfer->reportBuffer,
-                                  transfer->reportBufferLen, slot->ds5.features);
-      status = accepted ? STATUS_SUCCESS : STATUS_INVALID_DEVICE_REQUEST;
-    }
-    unlock_context(context);
-    if (operation_handle != nullptr) VhfAsyncOperationComplete(operation_handle, status);
-    return;
-  }
-
-  if (slot != nullptr && slot->parent != nullptr && transfer != nullptr &&
-      slot->force_feedback && transfer->reportId == k_pid_create_new_effect_report_id) {
-    pid_create_new_effect_report report {};
-    if (!read_pid_report(transfer, &report)) {
-      status = STATUS_INVALID_PARAMETER;
-    } else {
-      auto *const context = slot->parent;
-      lock_context(context);
-      if (!accepts_vhf_callbacks(*slot)) {
-        status = STATUS_DEVICE_NOT_READY;
-      } else {
-        // A full pool is a normal answer, not a transport failure: the host
-        // learns about it by reading Block Load next.
-        static_cast<void>(slot->pid.create_new_effect(report));
-        status = STATUS_SUCCESS;
-      }
-      unlock_context(context);
-    }
   }
 
   if (operation_handle != nullptr) {
@@ -2159,7 +2043,6 @@ void evt_pid_tick(WDFTIMER timer) {
 bool sc26_keepalive_tick(device_context *const context) noexcept {
   struct pending_submit {
     controller_slot *slot;
-    lvg::driver::report_buffer report;
     VHFHANDLE vhf;
   } pending[lvg::k_max_controllers] {};
   std::size_t count = 0;
@@ -2206,13 +2089,12 @@ bool sc26_keepalive_tick(device_context *const context) noexcept {
         report = lvg::driver::encode_sc26_input(slot.last_input, &slot.sc26);
       }
       auto &item = pending[count];
-      bool have_next = false;
       // The tick arms the timer once below for every slot; no per-slot re-arm.
       const auto status = pump_report_locked(context, slot,
         resend_due ? &report : nullptr, resend_due ? static_cast<ULONG>(sizeof(report)) : 0,
         lvg::driver::k_sc26_input_report_id, lvg::driver::report_kind::continuous,
-        &item.report, &have_next, &item.vhf, false);
-      if (NT_SUCCESS(status) && have_next) {
+        &item.vhf, false);
+      if (NT_SUCCESS(status) && item.vhf != nullptr) {
         item.slot = &slot;
         ++count;
       }
@@ -2230,7 +2112,7 @@ bool sc26_keepalive_tick(device_context *const context) noexcept {
   }
   unlock_context(context);
   for (std::size_t i = 0; i < count; ++i) {
-    std::ignore = submit_taken(context, *pending[i].slot, pending[i].report, pending[i].vhf);
+    std::ignore = submit_taken(context, *pending[i].slot, pending[i].vhf);
   }
   return any_active;
 }

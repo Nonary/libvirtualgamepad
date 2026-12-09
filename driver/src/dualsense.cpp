@@ -239,7 +239,7 @@ bool apply_ds5_touch(const touch_state_request &touch, ds5_state *const state) n
       if (!state->contact_active[index]) {
         // The other finger can remain held while this one wraps the 7-bit
         // counter. Never give two active contacts the same tracking identity.
-        const auto other = 1 - index;
+        const auto other = static_cast<std::uint8_t>(index ^ 1u);
         do {
           state->contact_tracking_id[index] = state->next_tracking_id;
           state->next_tracking_id = static_cast<std::uint8_t>((state->next_tracking_id + 1) & 0x7F);

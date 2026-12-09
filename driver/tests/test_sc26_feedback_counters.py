@@ -40,7 +40,8 @@ def pin(pattern, what):
         raise SystemExit('FAIL production source no longer ' + what)
     print('PASS production source ' + what)
 
-pin(r'enqueue_haptic\(slot->haptic_queue, slot->haptic_head, slot->haptic_count, event,\s*&slot->haptic_evicted\)',
+pin(r'enqueue_haptic\(slot->haptic_queue,\s*slot->haptic_head,\s*slot->haptic_count,'
+    r'\s*event,\s*&slot->haptic_evicted\)',
     'counts haptic evictions into the slot at the write-report call site')
 pin(r'valid_request\(static_cast<const lvg::controller_id_request \*>\(raw\), bytes\)',
     'accepts a controller_id_request on ioctl_query_info')
