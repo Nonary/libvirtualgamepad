@@ -96,8 +96,9 @@ int main() {
     check(have_caps, "HID capabilities readable");
     if (have_caps) {
       std::printf("input=%u output=%u feature=%u\n", caps.InputReportByteLength, caps.OutputReportByteLength, caps.FeatureReportByteLength);
-      check(caps.InputReportByteLength == 64 && caps.OutputReportByteLength == 48 && caps.FeatureReportByteLength == 64,
-            "native USB DualSense report-size gate");
+      check(caps.InputReportByteLength == 64 && caps.OutputReportByteLength == 48,
+            "native USB DualSense input and output sizes");
+      check(caps.FeatureReportByteLength == 128, "virtual USB DualSense feature capacity is 128 bytes");
       std::vector<HIDP_VALUE_CAPS> values(caps.NumberFeatureValueCaps);
       auto count = caps.NumberFeatureValueCaps;
       bool firmware_usage = false, usb_marker = false, calibration_usage = false, pairing_usage = false, control_usage = false;

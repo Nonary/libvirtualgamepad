@@ -54,7 +54,8 @@ int main() {
   for (auto [report, bits] : feature_bits) max_feature = std::max(max_feature, bits / 8 + 1);
   check(input_bits[1] / 8 + 1 == 64, "USB input is 64 bytes");
   check(output_bits[2] / 8 + 1 == 48, "USB output is 48 bytes");
-  check(max_feature == 64, "native DualSense minimum feature capacity");
+  constexpr std::size_t feature_capacity = 128;
+  check(max_feature == feature_capacity, "USB feature capacity is 128 bytes");
   check(features[0x85] == std::tuple{0xff00u, 0x2du, 2u}, "native USB transport marker");
   check(features[0x20] == std::tuple{0xff00u, 0x26u, 63u}, "USB firmware identity");
   check(features[5] == std::tuple{0xff00u, 0x33u, 40u}, "modern USB calibration identity");
@@ -62,16 +63,18 @@ int main() {
   check(features[8] == std::tuple{0xff00u, 0x34u, 47u}, "USB control identity");
 
   feature_state state;
-  std::array<std::uint8_t, 80> buffer;
+  std::array<std::uint8_t, feature_capacity + 1> buffer;
   for (auto [report, length] : {std::pair{5u, 41u}, {9u, 20u}, {0x20u, 64u}}) {
     buffer.fill(0xcd);
     check(get_feature(report, buffer.data(), length - 1, state) == 0, "short feature request rejected");
     check(buffer.front() == 0xcd && buffer.back() == 0xcd, "failed request leaves buffer alone");
     check(get_feature(report, buffer.data(), length, state) == length, "exact Linux/native USB request length");
     check(buffer[length] == 0xcd, "exact request does not overwrite caller boundary");
-    check(get_feature(report, buffer.data(), buffer.size(), state) == length, "maximum-size HID request returns actual length");
+    check(get_feature(report, buffer.data(), buffer.size(), state) == length, "oversized HID request returns actual length");
     check(buffer[0] == report, "response report id");
-    check(std::all_of(buffer.begin() + length, buffer.end(), [](auto v) { return v == 0; }), "successful response has no stale tail");
+    check(std::all_of(buffer.begin() + length, buffer.begin() + feature_capacity,
+                      [](auto v) { return v == 0; }), "successful response has no stale tail");
+    check(buffer.back() == 0xcd, "oversized request leaves the byte after the feature capacity untouched");
     check(feature_bits[report] / 8 + 1 == length, "response length matches descriptor");
   }
   get_feature(0x20, buffer.data(), buffer.size(), state);

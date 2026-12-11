@@ -25,6 +25,9 @@ readable button reports does not satisfy that sequence.
 | Input / output / maximum feature sizes | 64 / 48 / 64 bytes including report ID | Already correct |
 | Pairing descriptor | Feature 09, page FF00, usage 24, count 19 | Incorrect usage 34 |
 
+The Windows VHF descriptor advertises vendor Feature report `0xFE`, which sets
+the maximum feature buffer size to 128 bytes.
+
 The corrected descriptor exposes the complete USB feature inventory and restores
 logical maximum 255 after the button fields. We implement the native sensor-enable
 command precisely; unsupported factory/authentication operations still fail.
@@ -68,7 +71,8 @@ Gyro speed calibration is +/-512 degrees/s for +/-8192 counts, matching the
 encoder's 16 counts per degree/s. The previous +/-8192 degrees/s magnitudes made
 hosts interpret motion 16 times too large. Acceleration remains 8192 counts/g.
 Pairing replies use a stable, distinct, locally administered unicast address per
-slot in the host's expected byte order. Successful reads clear the caller's tail.
+slot in the host's expected byte order. Successful feature reads clear padding
+up to the advertised feature capacity.
 
 ## Evidence and regression checks
 
